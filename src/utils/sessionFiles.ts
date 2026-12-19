@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { ChatSession, ChatSessionData } from '../types';
+import { parseSessionText } from './chatSessionLog';
 
 export class SessionFileError extends Error {
     readonly context: string;
@@ -81,7 +82,7 @@ export async function loadSessionData(session: ChatSession): Promise<{ filePath:
     }
 
     try {
-        const sessionData = JSON.parse(sessionRaw) as ChatSessionData;
+        const sessionData = parseSessionText(sessionFilePath, sessionRaw);
         return { filePath: sessionFilePath, data: sessionData };
     } catch (error) {
         throw new SessionFileError(

@@ -8,6 +8,8 @@ import { generateChatHTML } from './renderers/chatRenderer';
 import { getChatStyles } from './renderers/styles';
 import { showCentralizedError } from './utils/notifications';
 import { loadSessionData, resolveAccessibleSessionFilePath, SessionFileError } from './utils/sessionFiles';
+import { isSessionFile, parseSessionText, sessionIdOf } from './utils/chatSessionLog';
+import { resolveUserDir } from './utils/userData';
 
 interface WorkspaceGroup {
     workspaceName: string;
@@ -34,7 +36,7 @@ class CopilotChatHistoryProvider implements vscode.TreeDataProvider<ChatSession 
     readonly onDidChangeTreeData: vscode.Event<ChatSession | WorkspaceGroup | undefined | null | void> = this._onDidChangeTreeData.event;
     private _searchFilter: string = '';
 
-    constructor() {}
+    constructor(private readonly userDir: string) {}
 
     refresh(): void {
         this._onDidChangeTreeData.fire();
@@ -184,9 +186,7 @@ class CopilotChatHistoryProvider implements vscode.TreeDataProvider<ChatSession 
         const sessions: ChatSession[] = [];
         
         try {
-            const isInsiders = vscode.env.appName.includes('Insiders');
-            const codeDir = isInsiders ? 'Code - Insiders' : 'Code';
-            const userDataPath = path.join(os.homedir(), 'AppData', 'Roaming', codeDir, 'User', 'workspaceStorage');
+            const userDataPath = path.join(this.userDir, 'workspaceStorage');
             
             if (!fs.existsSync(userDataPath)) {
                 return sessions;
@@ -208,11 +208,13 @@ class CopilotChatHistoryProvider implements vscode.TreeDataProvider<ChatSession 
                     if (fs.existsSync(workspaceJsonPath)) {
                         try {
                             const workspaceData = JSON.parse(fs.readFileSync(workspaceJsonPath, 'utf8'));
-                            if (workspaceData.folder) {
+                            // A folder window stores `folder`; a multi-root window stores `workspace` (its .code-workspace file)
+                            const workspaceUri = workspaceData.folder ?? workspaceData.workspace;
+                            if (workspaceUri) {
                                 // Конвертируем URI в нормальный путь
-                                workspacePath = this.uriToPath(workspaceData.folder);
+                                workspacePath = this.uriToPath(workspaceUri);
                                 if (workspacePath) {
-                                    workspaceName = path.basename(workspacePath);
+                                    workspaceName = path.basename(workspacePath).replace(/\.code-workspace$/, '');
                                     console.log(`Found workspace from workspace.json: ${workspaceName} -> ${workspacePath}`);
                                 }
                             }
@@ -239,15 +241,23 @@ class CopilotChatHistoryProvider implements vscode.TreeDataProvider<ChatSession 
                         }
                     }
 
-                    const sessionFiles = fs.readdirSync(chatSessionsPath)
-                        .filter(file => file.endsWith('.json'));
+                    // `.json` (older VS Code) and `.jsonl` (VS Code 1.109+) can both exist; per id, keep the newer file
+                    const newestById = new Map<string, { file: string; mtime: number }>();
+                    for (const file of fs.readdirSync(chatSessionsPath).filter(isSessionFile)) {
+                        const mtime = fs.statSync(path.join(chatSessionsPath, file)).mtimeMs;
+                        const known = newestById.get(sessionIdOf(file));
+                        if (!known || mtime > known.mtime) {
+                            newestById.set(sessionIdOf(file), { file, mtime });
+                        }
+                    }
+                    const sessionFiles = [...newestById.values()].map(entry => entry.file);
 
                     for (const sessionFile of sessionFiles) {
                         const sessionPath = path.join(chatSessionsPath, sessionFile);
                         const stats = fs.statSync(sessionPath);
                         
                         try {
-                            const sessionData = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
+                            const sessionData = parseSessionText(sessionFile, fs.readFileSync(sessionPath, 'utf8'));
                             const messageCount = sessionData.requests ? sessionData.requests.length : 0;
                             
                             // Пропускаем сессии без requests или с пустым массивом requests
@@ -273,7 +283,7 @@ class CopilotChatHistoryProvider implements vscode.TreeDataProvider<ChatSession 
                             }
                             
                             sessions.push({
-                                id: path.basename(sessionFile, '.json'),
+                                id: sessionIdOf(sessionFile),
                                 customTitle,
                                 workspaceName,
                                 workspacePath,
@@ -477,7 +487,9 @@ async function exportChatToMarkdown(session: ChatSession): Promise<void> {
 
 export function activate(context: vscode.ExtensionContext) {
     // Создаем провайдер данных
-    const chatHistoryProvider = new CopilotChatHistoryProvider();
+    const chatHistoryProvider = new CopilotChatHistoryProvider(
+        resolveUserDir(context.globalStorageUri?.fsPath, vscode.env.appName)
+    );
     
     // Регистрируем tree view
     vscode.window.createTreeView('copilotChatHistoryView', {
